@@ -29,10 +29,13 @@
 //! target additionally hides the source button from the title (see below). A rule without `shift+` applies only while the shift
 //! button is NOT held, so the shift button works like a Steam Input mode shift.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, RwLock};
+use std::sync::{LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
+
+mod edit;
+pub mod pages;
 
 pub const XI_UP: u16 = 0x0001;
 pub const XI_DOWN: u16 = 0x0002;
@@ -798,6 +801,8 @@ pub fn evaluate_xy(
 }
 
 static CONFIG: LazyLock<RwLock<RemapConfig>> = LazyLock::new(RwLock::default);
+/// The rules file, once it has been loaded.
+static RULES_PATH: OnceLock<PathBuf> = OnceLock::new();
 static LOADED_MTIME: LazyLock<RwLock<Option<SystemTime>>> = LazyLock::new(RwLock::default);
 
 /// The rules file as text; a missing file is empty ("no remapping"). Bytes that
@@ -813,6 +818,7 @@ fn read_rules(path: &Path) -> std::io::Result<String> {
 /// Loads (or reloads) the rules. When the file exists but can't be read (say, an
 /// editor has it locked) the current rules stay and the next check tries again.
 pub fn load(path: &Path) {
+    RULES_PATH.get_or_init(|| path.to_path_buf());
     let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let text = match read_rules(path) {
         Ok(text) => text,
@@ -835,6 +841,70 @@ pub fn load(path: &Path) {
     *CLICKS.lock().unwrap_or_else(|e| e.into_inner()) = ClickState::new();
     *HAPTICS.lock().unwrap_or_else(|e| e.into_inner()) = HapticState::new();
     *LOADED_MTIME.write().unwrap_or_else(|e| e.into_inner()) = mtime;
+}
+
+/// Called when a Steam Controller connects: gives a new install its default rules.
+/// An existing `GyroRemap.ini` is never touched, even an empty one.
+pub fn steam_controller_connected() {
+    if let Some(path) = RULES_PATH.get()
+        && create_first_rules(path)
+    {
+        tracing::info!(path = %path.display(), "GyroAim created GyroRemap.ini with the Steam Controller defaults");
+        load(path);
+    }
+}
+
+fn create_first_rules(path: &Path) -> bool {
+    use std::io::Write;
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut f) => match f.write_all(edit::first_rules().as_bytes()) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(%err, "GyroAim could not write the default remap rules");
+                false
+            }
+        },
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                tracing::warn!(%err, "GyroAim could not create GyroRemap.ini");
+            }
+            false
+        }
+    }
+}
+
+/// Number of loaded rules.
+pub fn rule_count() -> usize {
+    CONFIG.read().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// Buttons and touched trackpads held right now, before any remapping.
+pub fn raw_inputs() -> (u32, u32) {
+    (SDL_BUTTONS.load(Ordering::Acquire), SDL_TOUCH.load(Ordering::Acquire))
+}
+
+/// Buttons that were pressed in the settings overlay and not released since.
+static OVERLAY_HELD: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the overlay keeps this button from the game: always while it is open,
+/// and after that until the button is let go (so the B that closes it isn't a B in the game).
+pub fn overlay_holds(button: i32, real: bool, open: bool) -> bool {
+    let Some(bit) = u32::try_from(button).ok().and_then(|b| 1u32.checked_shl(b)) else {
+        return open;
+    };
+    if open {
+        if real {
+            OVERLAY_HELD.fetch_or(bit, Ordering::AcqRel);
+        }
+        return true;
+    }
+    if real {
+        return OVERLAY_HELD.load(Ordering::Acquire) & bit != 0;
+    }
+    if OVERLAY_HELD.load(Ordering::Acquire) & bit != 0 {
+        OVERLAY_HELD.fetch_and(!bit, Ordering::AcqRel);
+    }
+    false
 }
 
 /// Reloads the rules when the file changed on disk since the last load.
@@ -1940,6 +2010,11 @@ nope.btn1 = A
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("GyroRemap.ini");
         assert_eq!(read_rules(&file).unwrap(), "");
+        assert!(create_first_rules(&file), "a new install gets the defaults");
+        assert_eq!(parse(&read_rules(&file).unwrap()).0.len(), 1);
+        std::fs::write(&file, "").unwrap();
+        assert!(!create_first_rules(&file), "an existing file is left alone, even when empty");
+        assert_eq!(read_rules(&file).unwrap(), "");
         std::fs::write(&file, b"\xef\xbb\xbfany.btn16 = A # caf\xe9\r\n").unwrap();
         let (cfg, warns) = parse(&read_rules(&file).unwrap());
         assert_eq!((cfg.len(), warns.len()), (1, 0));
@@ -2009,5 +2084,16 @@ nope.btn1 = A
         let mut st = ClickState::new();
         assert_eq!(click_step(&mut st, &off, 1, pads, pads, &xy, at(0)), (1, false));
         assert_eq!(click_step(&mut st, &off, 0, pads, pads, &xy, at(1)), (0, false));
+    }
+
+    #[test]
+    fn overlay_presses_stay_out_of_the_game_until_released() {
+        assert!(!overlay_holds(30, true, false));
+        assert!(overlay_holds(30, true, true));
+        assert!(overlay_holds(30, false, true));
+        assert!(overlay_holds(30, true, true));
+        assert!(overlay_holds(30, true, false), "still held when the overlay closed");
+        assert!(!overlay_holds(30, false, false));
+        assert!(!overlay_holds(30, true, false), "a new press counts");
     }
 }

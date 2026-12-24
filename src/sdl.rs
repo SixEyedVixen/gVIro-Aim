@@ -69,6 +69,9 @@ unsafe extern "C" fn get_button_detour(pad: *mut c_void, button: i32) -> bool {
     if OWN_THREAD.with(Cell::get) {
         return real;
     }
+    if remap::overlay_holds(button, real, crate::menu::is_open()) {
+        return false;
+    }
     remap::sdl_button(button, real, crate::gyro::game_ctx())
 }
 
@@ -358,6 +361,9 @@ fn rescan(api: &SdlApi, pads: &mut Vec<SdlPad>) {
         );
         if vendor == crate::trackpad_haptics::VALVE_VID {
             crate::trackpad_haptics::controller_connected();
+        }
+        if crate::trackpad_haptics::is_steam_controller(vendor, product) {
+            remap::steam_controller_connected();
         }
         pads.push(SdlPad {
             id,

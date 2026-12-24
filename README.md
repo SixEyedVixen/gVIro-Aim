@@ -21,7 +21,7 @@ Verified against source for build `1.0.2.1` (`b99f876b...`, PE timestamp `1_794_
 | **Tequila** (`main`) | Supported | Drop into `mods\` beside the exe (or `LARP_MODS_DIR`). Chains cleanly with `mouselook`. |
 
 - **No hotkey conflicts:** `F4` and `RB + D-pad down` (`R1 + D-pad down`) are free on all three layers.
-- **Known caveats:** Tilt steering injects via `XInputGetState` (`xinput1_4.dll` / `xinput9_1_0.dll` / `xinput1_3.dll`), so it requires XInput (Xbox / DS4Windows / Steam Input). While the overlay is open, keyboard keys (`WH_KEYBOARD_LL`) and XInput controller buttons are held back from the game; native PlayStation HID and SDL3 buttons may still pass through.
+- **Known caveats:** Tilt steering injects via `XInputGetState` (`xinput1_4.dll` / `xinput9_1_0.dll` / `xinput1_3.dll`), so it requires XInput (Xbox / DS4Windows / Steam Input). While the overlay is open, keyboard keys (`WH_KEYBOARD_LL`) and XInput / SDL3 controller buttons are held back from the game; native PlayStation HID buttons may still pass through.
 
 ## Features
 
@@ -42,6 +42,7 @@ Verified against source for build `1.0.2.1` (`b99f876b...`, PE timestamp `1_794_
 - **In-game live settings overlay (`F4` / **RB + D-pad down** / `Shift+F4`):**
   - Press **`F4`** (configurable via `menu_key`) or **RB + D-pad down** on a controller (R1 + D-pad down on PlayStation pads) to open the settings overlay. It is drawn over the game itself — no separate window, taskbar button or focus change, so fullscreen games are not minimised.
   - Keyboard: `↑`/`↓` select, `←`/`→`/`Enter` change, `R` reload, `Esc`/`F4` close. Controller: D-pad select/change, `A` change, `B` close. Mouse click/scroll also work. While it is open these inputs are held back from the game. Every change applies immediately and saves to `GyroAim.ini`.
+  - The last row, **Button Remapping**, adds and edits remap rules in the game: see [Remapping](#remapping-gyroremapini).
   - Press **`Shift+F4`** to reload `GyroAim.ini` without restarting.
 - **Update notice:** once per session GyroAim asks GitHub for the latest release. If a newer one is out, a notice pops up at the top of the game for a few seconds and the overlay header shows it; press `U` / `Y` in the overlay to open the download page. Turn it off with `check_updates = false`.
 - **Advanced DualSense / DS4 features (ported from `joisful/vodka-dualsense`):**
@@ -94,7 +95,15 @@ Environment variables `LARP_DS_GYRO_*` override values from `GyroAim.ini` when s
 
 Experimental. Works with SDL3 gyro pads such as the 2026 Steam Controller while Steam Input is not running. DualShock 4 and DualSense are not supported here.
 
-1. Copy `GyroRemap.ini.example` to `mods\GyroRemap.ini`, beside `GyroAim.dll`.
+### In the game
+
+Open the overlay (`F4` or RB + D-pad down) and choose **Button Remapping** at the bottom. **Add a rule** waits for you to press the button, grip or trackpad you want to remap: click a trackpad to pick its click, or rest a finger on it to pick its touch. Then choose what it does and where it is active. Changes apply and save to `GyroRemap.ini` right away; your comments stay, and the previous file is kept as `GyroRemap.ini.bak`. Trackpad, mouse and haptic settings are in there too.
+
+The grips are listed as L4, L5, R4 and R5. The first time a Steam Controller connects and there is no `GyroRemap.ini`, one is created with a single rule: the left trackpad does nothing (its click would otherwise open the map). Delete that rule in the menu to get the map back.
+
+### By hand
+
+1. Open `mods\GyroRemap.ini`. If it isn't there, copy `GyroRemap.ini.example` to it, beside `GyroAim.dll`.
 2. Press each grip and trackpad in-game, then look in `mods\GyroAim.log` for `SDL input changed` lines. They show the numbers to use (`buttons=16` is `btn16`, `touch=1` is `touch1`).
 3. Add rules as `<context>.<source> = <target>`. Edits are picked up within about two seconds.
 
