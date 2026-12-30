@@ -41,12 +41,47 @@ const PED_IN_VEHICLE_BIT: u32 = 0x20;
 const WEAPON_UNARMED: u32 = 0xa271_9263;
 /// Every weapon of the game's sniper group in build 1.0.2.1 (hashes from
 /// Kerosene's weapon catalog, <https://github.com/ACDevkit/Kerosene>).
-const SNIPER_RIFLES: [u32; 5] = [
+const SNIPER_RIFLES: [u32; 23] = [
+    0x39e0_c0cd, // weapon_tool_binoculars (scoped like a sniper)
     0xf6f0_83a9, // Fairview FF-50
+    0x8115_09a3, //   Island Poacher FF-50
     0x2f82_4957, // Fairview FF-SR
+    0xe965_13dc, //   Internal Affairs FF-SR
     0x13a8_dc79, // Fortune & Son Laird 350
+    0x0369_e5c7, //   Fincredible
+    0x50b8_17d4, //   Hunter's
+    0x639c_a278, //   Kingfishers
+    0x9d58_7f85, //   Mister Mangrove
+    0xb042_ca80, //   Twin's
     0x3db0_3763, // Shrewsbury SM-69
+    0x1d01_18bb, //   Firebreak
+    0xd1f5_9b29, //   Cruel Huntsman's
+    0x7319_6453, //   FIB
+    0xf2ab_ae5d, //   Killtelligence
     0xc4e9_d4ed, // Shrewsbury SMS-01
+    0x9ba4_3839, //   Gun Nut
+    0xf80b_fc1e, //   IAA
+    // Base-game names, listed at https://sixstarmods.com/wiki/weapons/
+    0x785b_75a9, // weapon_sniper_country
+    0xa1af_081f, // weapon_sniper_heavy
+    0xfe6c_6c73, // weapon_sniper_hunter
+    0x681a_f4ee, // weapon_sniper_service
+];
+/// Not sniper rifles, but they take the 3-9x scope as well as a red dot, so they
+/// count only when the player turns "Scope on Rifles" on.
+const SCOPE_RIFLES: [u32; 12] = [
+    0xe685_e32f, // Hawk & Little Mediator
+    0x0616_263a, //   Mossy Mediator
+    0x796a_1f2a, // Hawk & Little Morgan
+    0xacbf_3e81, // Hillinger M306
+    0xcf33_9c0d, // Hillinger M306 TMR
+    0xd685_6f41, //   Black Eagle Import M306 TMR
+    0x7708_0f3e, // Wortham W-14
+    0x6980_d289, //   Shack Attack W-14
+    0x5e50_e4e2, //   Copperheads W-14
+    0x5694_b416, // Wortham W-22
+    0x0cb1_ac53, //   Kingfishers W-22
+    0xdbca_dd80, //   Redneck W-22
 ];
 const PED_POOL: usize = 0x0abb_6918;
 const ENTITY_POOL_PED: usize = 0x0abb_e7d8;
@@ -205,7 +240,8 @@ pub fn refresh_context() -> (bool, bool) {
     gyro::set_driving_seat(driving);
     let weapon = if blocked { None } else { held_weapon_in(base) };
     gyro::set_weapon_held(weapon.is_some());
-    gyro::set_sniper_held(weapon.is_some_and(is_sniper));
+    let scoped = crate::config::current().scope_on_rifles;
+    gyro::set_sniper_held(weapon.is_some_and(|w| is_sniper(w) || (scoped && SCOPE_RIFLES.contains(&w))));
     gyro::set_game_ctx(GameCtx::from_state(seat, driving, blocked, radio, wheel));
     (driving, blocked)
 }
@@ -491,26 +527,30 @@ fn is_sniper(weapon: u32) -> bool {
 
 /// Hash of the weapon in the player's hands; `None` when unarmed or unreadable.
 fn held_weapon_in(base: usize) -> Option<u32> {
-    let player = peek_ptr((base + LOCAL_PLAYER) as u64)?;
-    if peek::<u8>(player + 0x30)? != ENTITY_TYPE_PED {
-        return None;
+    weapon_probe(base).ok()
+}
+
+fn weapon_probe(base: usize) -> Result<u32, &'static str> {
+    let player = peek_ptr((base + LOCAL_PLAYER) as u64).ok_or("no player")?;
+    if peek::<u8>(player + 0x30).ok_or("no entity type")? != ENTITY_TYPE_PED {
+        return Err("player is not a ped");
     }
-    let ped_handle = peek::<u32>(player + 0x9c)?;
-    let (comp, elem_size) = ped_comp_with_size(base, ped_handle, PED_COMP_WEAPON_EQUIP)?;
+    let ped_handle = peek::<u32>(player + 0x9c).ok_or("no ped handle")?;
+    let (comp, elem_size) = ped_comp_with_size(base, ped_handle, PED_COMP_WEAPON_EQUIP).ok_or("no weapon component")?;
     if elem_size < 0x98 {
-        return None;
+        return Err("weapon component too small");
     }
-    let slot = peek_ptr(comp + 0x90)?;
-    let obj = peek_ptr(slot + 0x20)?;
-    let item = peek_ptr(obj + 0x28)?;
-    let hash = peek::<u32>(item + 0x20)?;
+    let slot = peek_ptr(comp + 0x90).ok_or("no weapon slot")?;
+    let obj = peek_ptr(slot + 0x20).ok_or("no weapon object")?;
+    let item = peek_ptr(obj + 0x28).ok_or("no weapon item")?;
+    let hash = peek::<u32>(item + 0x20).ok_or("no weapon hash")?;
     if hash == 0 || hash == WEAPON_UNARMED {
-        return None;
+        return Err("unarmed");
     }
     let unarmed_flag = peek_ptr(item + 0x10)
         .and_then(|cwi| peek::<u8>(cwi + 0x351))
         .is_some_and(|b| b & 0x80 != 0);
-    (!unarmed_flag).then_some(hash)
+    if unarmed_flag && !is_sniper(hash) { Err("unarmed flag") } else { Ok(hash) }
 }
 
 #[cfg(all(test, not(pengvin)))]

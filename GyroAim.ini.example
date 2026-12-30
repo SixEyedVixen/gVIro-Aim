@@ -28,6 +28,10 @@ invert_y = false
 sniper_sensitivity_x = 100
 sniper_sensitivity_y = 100
 
+# true when a magnified scope is fitted on the Mediator, Morgan, M306, M306 TMR,
+# W-14 or W-22: they then use the sniper sensitivity too. Leave false for red dot.
+scope_on_rifles = false
+
 # On-foot & passenger activation: l2_hold | weapon | l2_or_weapon | always
 activation = l2_hold
 

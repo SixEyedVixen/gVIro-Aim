@@ -445,7 +445,7 @@ fn the_mod_works_from_loading_to_shutdown() {
     DRIVEBY.store(0xffff_ff00, SeqCst); // only the low byte counts
     context(true, false);
     VEHICLE.store(0, SeqCst);
-    context(false, true); // on foot, L2 aims
+    context(false, false); // on foot with empty hands, L2 does nothing
 
     // Remap rules: Square also presses Cross, Triangle a key, and the touchpad's click is hidden.
     let held = Pad { buttons: abi::PAD_X | abi::PAD_Y | abi::PAD_VIEW, ..Pad::default() };

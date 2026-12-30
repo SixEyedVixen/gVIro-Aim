@@ -12,9 +12,9 @@ use crate::remap;
 use crate::remap::pages::{Act, Kind, Pages, Row};
 
 /// Settings rows, and also how many rows of a longer page fit.
-pub const ITEM_COUNT: usize = 21;
+pub const ITEM_COUNT: usize = 22;
 /// The row that opens the remapping pages.
-const REMAP_ITEM: usize = 20;
+const REMAP_ITEM: usize = 21;
 
 /// The selected settings row.
 static SELECTED: AtomicUsize = AtomicUsize::new(0);
@@ -164,6 +164,7 @@ pub fn item_row(settings: &Settings, index: usize) -> (&'static str, String) {
         17 => ("Steering Sens", format!("{:.2}x", settings.steering_sensitivity)),
         18 => ("Steering Deadzone", format!("{:.1} deg", settings.steering_deadzone_deg)),
         19 => ("Check for Updates", on_off(settings.check_updates)),
+        20 => ("Scope on Rifles", on_off(settings.scope_on_rifles)),
         REMAP_ITEM => ("Button Remapping", match remap::rule_count() {
             0 => "Off".to_string(),
             1 => "1 rule".to_string(),
@@ -200,6 +201,7 @@ pub fn adjust_item(settings: &mut Settings, index: usize, dir: i32) {
         17 => settings.steering_sensitivity = step_f(settings.steering_sensitivity, 0.1, 0.2, 5.0),
         18 => settings.steering_deadzone_deg = step_f(settings.steering_deadzone_deg, 0.5, 0.0, 15.0),
         19 => settings.check_updates = !settings.check_updates,
+        20 => settings.scope_on_rifles = !settings.scope_on_rifles,
         _ => {}
     }
 }
@@ -240,6 +242,8 @@ mod tests {
         assert!(s.steering);
         adjust_item(&mut s, 19, 1);
         assert!(!s.check_updates);
+        adjust_item(&mut s, 20, 1);
+        assert!(s.scope_on_rifles);
     }
 
     #[test]

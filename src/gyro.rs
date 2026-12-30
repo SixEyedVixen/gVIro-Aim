@@ -21,6 +21,8 @@ pub const RIGHT_STICK_BUTTON: u32 = 1 << 7;
 pub enum Sony {
     DualShock4,
     DualSense,
+    /// GameSir Cyclone 2 vendor HID stream available alongside XInput in Xbox mode.
+    GameSirCyclone2,
 }
 
 impl Sony {
@@ -36,6 +38,7 @@ impl Sony {
         match self {
             Self::DualShock4 => "DualShock 4",
             Self::DualSense => "DualSense",
+            Self::GameSirCyclone2 => "GameSir Cyclone 2 (XInput HID gyro)",
         }
     }
 
@@ -43,6 +46,7 @@ impl Sony {
         match self {
             Self::DualShock4 => 0x02,
             Self::DualSense => 0x05,
+            Self::GameSirCyclone2 => 0x00,
         }
     }
 }
@@ -212,10 +216,20 @@ impl Default for ImuCalibration {
 }
 
 impl ImuCalibration {
+    /// Factory scale from the Cyclone 2 vendor HID report: gyro ±2000 deg/s,
+    /// accelerometer ±4 g. This interface does not expose a Sony-style calibration report.
+    pub fn gamesir_cyclone2() -> Self {
+        Self {
+            gyro: [Axis { bias: 0.0, scale: 1.0 / 16.3835 }; 3],
+            accel: [Axis { bias: 0.0, scale: 1.0 / 8191.75 }; 3],
+        }
+    }
+
     pub fn from_feature(pad: Sony, data: &[u8], bluetooth: bool, dongle: bool) -> Self {
         let valid_header = match pad {
             Sony::DualSense => data.len() >= 35 && data[0] == 0x05,
             Sony::DualShock4 => data.len() >= 35 && matches!(data[0], 0x02 | 0x05),
+            Sony::GameSirCyclone2 => false,
         };
         if !valid_header {
             return Self::default();
@@ -737,8 +751,10 @@ impl Tracker {
         }
 
         if !ctx.in_driving_seat {
+            // Known to be holding nothing: L2 alone must not turn the gyro on.
+            let empty_handed = ctx.weapon_detection_ready && !ctx.weapon_held;
             return match self.settings.activation {
-                ActivationMode::L2Hold => self.l2_held(l2, now),
+                ActivationMode::L2Hold => !empty_handed && self.l2_held(l2, now),
                 ActivationMode::WeaponHeld => {
                     if ctx.weapon_detection_ready {
                         ctx.weapon_held
@@ -747,7 +763,8 @@ impl Tracker {
                     }
                 }
                 ActivationMode::L2OrWeapon => {
-                    (ctx.weapon_detection_ready && ctx.weapon_held) || self.l2_held(l2, now)
+                    (ctx.weapon_detection_ready && ctx.weapon_held)
+                        || (!empty_handed && self.l2_held(l2, now))
                 }
                 ActivationMode::AlwaysOn => true,
             };
@@ -876,6 +893,12 @@ fn sony_sensor_layout(
         (Sony::DualShock4, true, 0x11, 27..) => {
             let tick = u32::from(u16::from_le_bytes([data[12], data[13]]));
             Some((15, 21, tick, TimestampKind::Ds4Tick))
+        }
+        // GameSir Cyclone 2 XInput mode exposes a vendor HID report (ID 0x12)
+        // in parallel with XUSB. Offsets below include the report ID byte.
+        (Sony::GameSirCyclone2, false, 0x12, 25..) => {
+            let tick = u32::from(u16::from_le_bytes([data[10], data[11]]));
+            Some((13, 19, tick, TimestampKind::Ds4Tick))
         }
         _ => None,
     }
@@ -1034,5 +1057,108 @@ mod tests {
         assert!(pad.sample_sony_with_context(Sony::DualSense, &r, false, 1.0, false, SampleContext { touched: true, ..Default::default() }, t0 + Duration::from_millis(4)).is_some());
         // While driving with gyro steering live: gyro aiming pauses cleanly.
         assert!(pad.sample_sony_with_context(Sony::DualSense, &r, false, 1.0, true, SampleContext { in_driving_seat: true, touched: true, steering_live: true, ..Default::default() }, t0 + Duration::from_millis(8)).is_none());
+    }
+
+    #[test]
+    fn gamesir_cyclone2_vendor_report_is_parsed() {
+        let mut data = [0u8; 64];
+        data[0] = 0x12;
+        data[10..12].copy_from_slice(&0_u16.to_le_bytes());
+        data[13..15].copy_from_slice(&0_i16.to_le_bytes());
+        data[15..17].copy_from_slice(&(-160_i16).to_le_bytes());
+        data[17..19].copy_from_slice(&0_i16.to_le_bytes());
+        data[19..21].copy_from_slice(&0_i16.to_le_bytes());
+        data[21..23].copy_from_slice(&0_i16.to_le_bytes());
+        data[23..25].copy_from_slice(&8192_i16.to_le_bytes());
+        let mut tracker = Tracker::new(
+            ImuCalibration::gamesir_cyclone2(),
+            Settings {
+                smoothing_ms: 0.0,
+                tightening_dps: 0.0,
+                deadzone_dps: 0.0,
+                space: GyroSpace::Local,
+                driving: DrivingMode::Off,
+                auto_calibrate: false,
+                ..Settings::default()
+            },
+        );
+        let now = Instant::now();
+        // The first sample only starts the clock: no time has passed yet.
+        let mut first = tracker.sample_sony(Sony::GameSirCyclone2, &data, false, 1.0, false, now).unwrap();
+        assert_eq!(first.drain(now), [0.0; 2]);
+        let next = now + Duration::from_millis(4);
+        data[10..12].copy_from_slice(&750_u16.to_le_bytes());
+        let mut motion = tracker
+            .sample_sony(Sony::GameSirCyclone2, &data, false, 1.0, false, next)
+            .expect("second Cyclone 2 sample should produce motion");
+        assert!((motion.drain(next)[0].to_degrees() - 0.04).abs() < 0.01);
+    }
+
+    #[test]
+    fn gamesir_cyclone2_layout_and_calibration() {
+        let cal = ImuCalibration::gamesir_cyclone2();
+        for axis in cal.gyro {
+            assert!((axis.rate(32767.0) - 2000.0).abs() < 0.01);
+            assert!((axis.rate(-32767.0) + 2000.0).abs() < 0.01);
+        }
+        for axis in cal.accel {
+            assert!((axis.rate(32767.0) - 4.0).abs() < 0.001);
+        }
+        let mut data = [0u8; 64];
+        data[0] = 0x12;
+        data[10..12].copy_from_slice(&0x1234_u16.to_le_bytes());
+        let (gyro, accel, tick, _) = sony_sensor_layout(Sony::GameSirCyclone2, &data, false).unwrap();
+        assert_eq!((gyro, accel, tick), (13, 19, 0x1234));
+        assert!(sony_sensor_layout(Sony::GameSirCyclone2, &data[..24], false).is_none());
+        data[0] = 0x01;
+        assert!(sony_sensor_layout(Sony::GameSirCyclone2, &data, false).is_none());
+    }
+
+    #[test]
+    fn cyclone2_sniper_gains_scale_both_axes() {
+        let turn = |sniper_held: bool| {
+            let settings = Settings {
+                sniper_gain_x: 0.25,
+                sniper_gain_y: 0.5,
+                space: GyroSpace::Local,
+                smoothing_ms: 0.0,
+                tightening_dps: 0.0,
+                deadzone_dps: 0.0,
+                auto_calibrate: false,
+                ..Settings::default()
+            };
+            let mut pad = Tracker::new(ImuCalibration::gamesir_cyclone2(), settings);
+            let ctx = SampleContext { weapon_held: true, sniper_held, ..Default::default() };
+            let mut data = [0u8; 64];
+            data[0] = 0x12;
+            data[13..15].copy_from_slice(&800_i16.to_le_bytes());
+            data[15..17].copy_from_slice(&800_i16.to_le_bytes());
+            data[23..25].copy_from_slice(&8192_i16.to_le_bytes());
+            let t0 = Instant::now();
+            let t1 = t0 + Duration::from_millis(4);
+            pad.sample_sony_with_context(Sony::GameSirCyclone2, &data, false, 1.0, false, ctx, t0);
+            data[10..12].copy_from_slice(&750_u16.to_le_bytes());
+            let mut motion = pad.sample_sony_with_context(Sony::GameSirCyclone2, &data, false, 1.0, false, ctx, t1).unwrap();
+            motion.drain(t1)
+        };
+        let (normal, scoped) = (turn(false), turn(true));
+        assert!(normal[0] != 0.0 && normal[1] != 0.0);
+        assert!((scoped[0] / normal[0] - 0.25).abs() < 1e-3);
+        assert!((scoped[1] / normal[1] - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn l2_does_nothing_when_empty_handed() {
+        for activation in [ActivationMode::L2Hold, ActivationMode::L2OrWeapon] {
+            let mut pad = Tracker::new(ImuCalibration::default(), Settings { activation, ..raw_settings() });
+            let mut on = |ready: bool, held: bool| {
+                let ctx = SampleContext { weapon_detection_ready: ready, weapon_held: held, ..Default::default() };
+                pad.update_activation(1.0, false, ctx, Instant::now())
+            };
+            assert!(!on(true, false), "empty hands");
+            assert!(on(true, true), "weapon in hand");
+            // Without weapon detection L2 keeps working as before.
+            assert!(on(false, false));
+        }
     }
 }

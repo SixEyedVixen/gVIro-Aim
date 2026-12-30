@@ -194,6 +194,9 @@ pub struct Settings {
     pub menu_vk: Option<u32>,
     /// Check GitHub once per session for a newer GyroAim release.
     pub check_updates: bool,
+    /// A magnified scope is fitted on the rifles / revolver that can also take a
+    /// red dot: use the sniper gains for them. Sniper rifles always use them.
+    pub scope_on_rifles: bool,
 }
 
 static LIVE_SETTINGS: LazyLock<RwLock<Settings>> = LazyLock::new(|| RwLock::new(Settings::default()));
@@ -306,6 +309,7 @@ impl Default for Settings {
             steering_lock_deg: DEFAULT_STEERING_LOCK_DEG,
             menu_vk: Some(DEFAULT_MENU_VK),
             check_updates: true,
+            scope_on_rifles: false,
         }
     }
 }
@@ -349,7 +353,7 @@ impl Settings {
             deadzone_dps, accel_max,
             accel_min_dps, accel_max_dps, activation, space, driving, auto_calibrate, touch_gate,
             steering, steering_sensitivity, steering_deadzone_deg, steering_lock_deg, menu_vk,
-            check_updates,
+            check_updates, scope_on_rifles,
         );
 
         let values = out.ini_values();
@@ -388,6 +392,7 @@ impl Settings {
             ("enabled", self.enabled.to_string()),
             ("menu_key", format_vk(self.menu_vk)),
             ("check_updates", self.check_updates.to_string()),
+            ("scope_on_rifles", self.scope_on_rifles.to_string()),
             ("sensitivity_x", ((self.gain_x.abs() * 100.0).round() as i32).to_string()),
             ("sensitivity_y", ((self.gain_y.abs() * 100.0).round() as i32).to_string()),
             ("sniper_sensitivity_x", ((self.sniper_gain_x * 100.0).round() as i32).to_string()),
@@ -472,6 +477,7 @@ impl Settings {
             .map(|v| parse_vk(&v))
             .unwrap_or(Some(DEFAULT_MENU_VK));
         let check_updates = get_bool("check_updates", "LARP_DS_GYRO_UPDATES", true);
+        let scope_on_rifles = get_bool("scope_on_rifles", "LARP_DS_GYRO_SCOPE_RIFLES", false);
 
         Self {
             enabled,
@@ -496,6 +502,7 @@ impl Settings {
             steering_lock_deg,
             menu_vk,
             check_updates,
+            scope_on_rifles,
         }
     }
 
