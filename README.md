@@ -29,6 +29,7 @@ Settings and remap rules below apply to every layer. The rest describes the Wind
 ## Features
 
 - **Controllers:**
+  - **GameSir Cyclone 2 (XInput + 2.4 GHz dongle):** reads the vendor HID IMU stream (`VID 3537`, `PID 100B`, usage page `0xFFF0`) alongside XUSB. Gyro samples use report `0x12`; the reader sends the documented `0x0F 0xF2` heartbeat approximately once per second to keep the stream enabled. XInput remains the game's controller path, so button/stick input and rumble remain on XUSB.
   - **DualShock 4** (both revisions + Sony wireless adapter / virtual DS4) over USB & Bluetooth via read-only Windows HID
   - **DualSense & DualSense Edge** over USB & Bluetooth via read-only Windows HID
   - **SDL3 motion pads** (Switch Pro, Steam Deck, 8BitDo, etc.) via non-destructive `SDL_GetGamepadSensorData` when `SDL3.dll` is loaded (skips Sony VID `0x054C` so DualShock 4 / DualSense are never double-counted)

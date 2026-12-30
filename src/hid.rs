@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Read-only Windows HID scanner and reader threads for DualShock 4, DualSense,
-//! DualSense Edge, and Sony's DS4 wireless adapter (USB + Bluetooth).
+//! Windows HID scanner and reader threads for Sony pads and GameSir Cyclone 2.
+//! Sony devices are read-only; Cyclone 2 also receives its vendor HID heartbeat.
 
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -21,6 +21,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
+    WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED};
 use windows_sys::Win32::System::Threading::CreateEventW;
@@ -89,13 +90,13 @@ pub fn take_gyro() -> [f32; 2] {
 fn scan() {
     for path in hid_paths() {
         let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
-        if !lower.contains("054c") {
+        if !lower.contains("054c") && !lower.contains("3537") {
             continue;
         }
         if PADS.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|p| p.path == path) {
             continue;
         }
-        let Some((handle, mut input_len, mut feat_len, kind, dongle)) = open(&path) else {
+        let Some((handle, output_handle, mut input_len, mut feat_len, output_len, kind, dongle)) = open(&path) else {
             continue;
         };
         if input_len == 0 {
@@ -104,10 +105,13 @@ fn scan() {
         if feat_len == 0 {
             feat_len = 64;
         }
-        let bluetooth = lower.contains("{00001124-") || input_len > 64;
+        let bluetooth = kind != Sony::GameSirCyclone2 && (lower.contains("{00001124-") || input_len > 64);
+        let is_gamesir = kind == Sony::GameSirCyclone2;
         let mut feat = vec![0u8; feat_len];
-        let got_full = feature(handle, kind.full_reports_feature(), &mut feat);
-        let cal = if kind == Sony::DualShock4 && bluetooth {
+        let got_full = !is_gamesir && feature(handle, kind.full_reports_feature(), &mut feat);
+        let cal = if is_gamesir {
+            ImuCalibration::gamesir_cyclone2()
+        } else if kind == Sony::DualShock4 && bluetooth {
             let mut bt_cal = vec![0u8; feat_len];
             if feature(handle, 0x05, &mut bt_cal) {
                 ImuCalibration::from_feature(kind, &bt_cal, true, dongle)
@@ -121,7 +125,7 @@ fn scan() {
         } else {
             ImuCalibration::default()
         };
-        let mac = address(handle, kind, bluetooth, &mut feat);
+        let mac = if is_gamesir { None } else { address(handle, kind, bluetooth, &mut feat) };
         let id = {
             let mut pads = PADS.lock().unwrap_or_else(PoisonError::into_inner);
             if mac.is_some() && pads.iter().any(|p| p.mac == mac) {
@@ -140,22 +144,29 @@ fn scan() {
             }
         };
         let Some(id) = id else {
-            unsafe { CloseHandle(handle) };
+            unsafe {
+                CloseHandle(handle);
+                if !output_handle.is_null() { CloseHandle(output_handle); }
+            };
             continue;
         };
-        tracing::info!(pad = kind.name(), bluetooth, got_full, input_len, feat_len, "GyroAim connected Sony HID pad");
+        tracing::info!(pad = kind.name(), bluetooth, got_full, input_len, feat_len, output_len, "GyroAim connected HID pad");
         let latest = config::current();
         let tracker = Tracker::new(cal, latest);
         let tilt = steering::Tilt::from_settings(latest);
         let raw = handle as usize;
+        let raw_output = output_handle as usize;
         if std::thread::Builder::new()
             .name("gyro-hid-reader".into())
-            .spawn(move || read_loop(raw as HANDLE, id, kind, dongle, bluetooth, input_len, tracker, tilt))
+            .spawn(move || read_loop(raw as HANDLE, raw_output as HANDLE, id, kind, dongle, bluetooth, input_len, output_len, tracker, tilt))
             .is_err()
         {
             steering::forget(id);
             PADS.lock().unwrap_or_else(PoisonError::into_inner).retain(|p| p.id != id);
-            unsafe { CloseHandle(handle) };
+            unsafe {
+                CloseHandle(handle);
+                if !output_handle.is_null() { CloseHandle(output_handle); }
+            };
         }
     }
 }
@@ -163,21 +174,30 @@ fn scan() {
 #[allow(clippy::too_many_arguments)]
 fn read_loop(
     handle: HANDLE,
+    output_handle: HANDLE,
     id: u64,
     kind: Sony,
     dongle: bool,
     bluetooth: bool,
     input_len: usize,
+    output_len: usize,
     mut tracker: Tracker,
     mut tilt: steering::Tilt,
 ) {
     let mut last_rev = config::revision();
     let mut last_full_retry = Instant::now();
     let mut logged_short = false;
+    let mut last_heartbeat = Instant::now() - Duration::from_secs(2);
     let mut buf = vec![0u8; input_len];
     let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
     if !event.is_null() {
         loop {
+            if kind == Sony::GameSirCyclone2 && last_heartbeat.elapsed() >= Duration::from_millis(900) {
+                if !gamesir_heartbeat(output_handle, output_len) {
+                    tracing::warn!("GyroAim GameSir HID heartbeat failed; vendor IMU reports may stop");
+                }
+                last_heartbeat = Instant::now();
+            }
             let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
             overlapped.hEvent = event;
             let mut got = 0u32;
@@ -195,6 +215,16 @@ fn read_loop(
                 }
                 if unsafe { GetLastError() } != WAIT_TIMEOUT {
                     break false;
+                }
+                // The HID read can remain pending while the controller is idle.
+                // Keep the vendor stream alive even during that wait.
+                if kind == Sony::GameSirCyclone2
+                    && last_heartbeat.elapsed() >= Duration::from_millis(900)
+                {
+                    if !gamesir_heartbeat(output_handle, output_len) {
+                        tracing::warn!("GyroAim GameSir HID heartbeat failed; vendor IMU reports may stop");
+                    }
+                    last_heartbeat = Instant::now();
                 }
             };
             if !done {
@@ -255,8 +285,11 @@ fn read_loop(
     steering::forget(id);
     input::forget(input::Source::Hid, id);
     PADS.lock().unwrap_or_else(PoisonError::into_inner).retain(|p| p.id != id);
-    unsafe { CloseHandle(handle) };
-    tracing::info!(pad = kind.name(), bluetooth, "GyroAim disconnected Sony HID pad");
+    unsafe {
+        CloseHandle(handle);
+        if !output_handle.is_null() { CloseHandle(output_handle); }
+    };
+    tracing::info!(pad = kind.name(), bluetooth, "GyroAim disconnected HID pad");
 }
 
 struct ParsedButtons {
@@ -268,6 +301,14 @@ struct ParsedButtons {
 
 fn parse_buttons(pad: Sony, report: &[u8], bluetooth: bool) -> Option<ParsedButtons> {
     let report_id = *report.first()?;
+    if pad == Sony::GameSirCyclone2 {
+        if report_id != 0x12 || report.len() < 25 {
+            return None;
+        }
+        let l2 = f32::from(report[8]) / 255.0;
+        let r3 = (report[6] & 0x80) != 0;
+        return Some(ParsedButtons { l2, r3, menu: 0 });
+    }
     let (triggers, buttons) = match (pad, report_id, bluetooth) {
         (Sony::DualSense, 0x01, false) => (5, 8),
         (Sony::DualSense, 0x31, true) => (6, 9),
@@ -319,6 +360,7 @@ fn address(handle: HANDLE, pad: Sony, bluetooth: bool, buffer: &mut [u8]) -> Opt
     let id = match pad {
         Sony::DualShock4 => 0x12,
         Sony::DualSense => 0x09,
+        Sony::GameSirCyclone2 => return None,
     };
     if !feature(handle, id, buffer) {
         return None;
@@ -327,7 +369,7 @@ fn address(handle: HANDLE, pad: Sony, bluetooth: bool, buffer: &mut [u8]) -> Opt
     (mac != [0; 6]).then_some(mac)
 }
 
-fn open(path: &[u16]) -> Option<(HANDLE, usize, usize, Sony, bool)> {
+fn open(path: &[u16]) -> Option<(HANDLE, HANDLE, usize, usize, usize, Sony, bool)> {
     let mut name = path.to_vec();
     name.push(0);
     let handle = unsafe {
@@ -345,29 +387,85 @@ fn open(path: &[u16]) -> Option<(HANDLE, usize, usize, Sony, bool)> {
         return None;
     }
     let mut attrs = HIDD_ATTRIBUTES { Size: size_of::<HIDD_ATTRIBUTES>() as u32, ..Default::default() };
-    let kind = unsafe { HidD_GetAttributes(handle, &mut attrs) }
-        .then(|| Sony::of(attrs.VendorID, attrs.ProductID))
-        .flatten();
+    if !unsafe { HidD_GetAttributes(handle, &mut attrs) } {
+        unsafe { CloseHandle(handle) };
+        return None;
+    }
+    let mut preparsed = 0;
+    if !unsafe { HidD_GetPreparsedData(handle, &mut preparsed) } {
+        unsafe { CloseHandle(handle) };
+        return None;
+    }
+    let mut caps = HIDP_CAPS::default();
+    let status = unsafe { HidP_GetCaps(preparsed, &mut caps) };
+    unsafe { HidD_FreePreparsedData(preparsed) };
+    if status != HIDP_STATUS_SUCCESS {
+        unsafe { CloseHandle(handle) };
+        return None;
+    }
+
+    let kind = if let Some(sony) = Sony::of(attrs.VendorID, attrs.ProductID) {
+        Some(sony)
+    } else if attrs.VendorID == 0x3537
+        && attrs.ProductID == 0x100B
+        && caps.UsagePage == 0xFFF0
+    {
+        Some(Sony::GameSirCyclone2)
+    } else {
+        None
+    };
     if let Some(kind) = kind {
-        let mut preparsed = 0;
-        if unsafe { HidD_GetPreparsedData(handle, &mut preparsed) } {
-            let mut caps = HIDP_CAPS::default();
-            let status = unsafe { HidP_GetCaps(preparsed, &mut caps) };
-            unsafe { HidD_FreePreparsedData(preparsed) };
-            if status == HIDP_STATUS_SUCCESS {
-                let dongle = attrs.VendorID == 0x054C && attrs.ProductID == 0x0BA0;
-                return Some((
-                    handle,
-                    usize::from(caps.InputReportByteLength),
-                    usize::from(caps.FeatureReportByteLength),
-                    kind,
-                    dongle,
-                ));
+        // Keep Sony pads on their original read-only handle. Only the
+        // Cyclone 2 vendor interface needs write access for its 1 Hz heartbeat.
+        let output_handle = if kind == Sony::GameSirCyclone2 {
+            let writable = unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    GENERIC_READ | windows_sys::Win32::Foundation::GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            if writable == INVALID_HANDLE_VALUE {
+                unsafe { CloseHandle(handle) };
+                return None;
             }
-        }
+            writable
+        } else {
+            std::ptr::null_mut()
+        };
+        let dongle = attrs.VendorID == 0x054C && attrs.ProductID == 0x0BA0;
+        return Some((
+            handle,
+            output_handle,
+            usize::from(caps.InputReportByteLength),
+            usize::from(caps.FeatureReportByteLength),
+            usize::from(caps.OutputReportByteLength).max(64),
+            kind,
+            dongle,
+        ));
     }
     unsafe { CloseHandle(handle) };
     None
+}
+
+/// Keeps the Cyclone 2 vendor input stream enabled while leaving XUSB untouched.
+fn gamesir_heartbeat(handle: HANDLE, output_len: usize) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    let len = output_len.max(2);
+    let mut report = vec![0u8; len];
+    report[0] = 0x0F;
+    report[1] = 0xF2;
+    let mut written = 0u32;
+    unsafe {
+        WriteFile(handle, report.as_ptr(), report.len() as u32, &mut written, std::ptr::null_mut()) != 0
+            && written as usize == report.len()
+    }
 }
 
 fn hid_paths() -> Vec<Vec<u16>> {
