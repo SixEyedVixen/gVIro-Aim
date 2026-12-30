@@ -10,13 +10,34 @@ This fork is based on the original **gVIro-Aim v0.5.0** and includes additional 
 - Keeps normal XInput input handling, including buttons, sticks and vibration.
 
 #### Expanded sniper weapon detection
-- Added missing weapon hashes to the sniper weapon list so sniper sensitivity works with additional weapons.
-- Added support for the following weapon hashes:
-  - `0xFE6C6C73` — `weapon_sniper_hunter`
-  - `0x681AF4EE` — `weapon_sniper_service`
-  - `0x785B75A9` — `weapon_sniper_country`
-  - `0xA1AF081F` — `weapon_sniper_heavy`
-- Added additional weapon variants identified through the Kerosene weapon catalog.
+
+Added missing weapon hashes to the sniper detection list.
+
+**Base-game weapon hashes:**
+- `0xFE6C6C73` — `weapon_sniper_hunter` *(tested)*
+- `0x681AF4EE` — `weapon_sniper_service` *(tested)*
+- `0x785B75A9` — `weapon_sniper_country` *(not tested)*
+- `0xA1AF081F` — `weapon_sniper_heavy` *(not tested)*
+
+**Additional weapon variants from the Kerosene weapon catalog:**
+
+The following hashes have been added but have not yet been individually tested in-game:
+
+- `0x811509A3` — Island Poacher FF-50
+- `0xE96513DC` — Internal Affairs FF-SR
+- `0x0369E5C7` — Fincredible Laird 350
+- `0x50B817D4` — Hunter's Laird 350
+- `0x639CA278` — Kingfishers Laird 350
+- `0x9D587F85` — Mister Mangrove Laird 350
+- `0xB042CA80` — Twin's Laird 350
+- `0x1D0118BB` — Firebreak SM-69
+- `0xD1F59B29` — Cruel Huntsman's SM-69
+- `0x73196453` — FIB SM-69
+- `0xF2ABAE5D` — Killtelligence SM-69
+- `0x9BA43839` — Gun Nut SMS-01
+- `0xF80BFC1E` — IAA SMS-01
+
+These additional variants are included in the sniper detection list, but their behavior has not been independently verified in-game.
 
 #### Scope on Rifles setting
 - Added a **Scope on Rifles** toggle to the F4 configuration menu.
