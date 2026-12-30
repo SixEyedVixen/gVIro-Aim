@@ -67,5 +67,3 @@ This fork is designed to work with the same controllers supported by the origina
 - **Other XInput controllers with built-in gyro:** May work if their gyro data can be accessed through a supported HID protocol, but compatibility is not guaranteed.
 
 **A GameSir Cyclone 2 is not required to use this fork.**
-
-See [Fork differences](#fork-differences) for a full list of changes.
