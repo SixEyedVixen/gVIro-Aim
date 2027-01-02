@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
-use GyroAim::config::{self, ActivationMode, Settings, SteeringProfile, TouchGate};
+use GyroAim::config::{self, ActivationMode, AimProfile, Settings, SteeringProfile, TouchGate};
 use GyroAim::gyro::{self, ImuCalibration, SampleContext, Tracker};
 use GyroAim::pengvin::abi::{self, Callbacks, HookFn, Pad, Surface, Utf8, at};
 #[cfg(feature = "pengvin-update-check")]
@@ -1012,5 +1012,158 @@ fn migrates_saved_pengvin_settings_into_gyroaim_ini() {
         assert_eq!(Settings::parse_with_env(&text, |_| None).touch_gate, expected);
         unsafe { callbacks.shutdown.unwrap()(0) };
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn preserves_old_aiming_defaults_on_first_start_without_ini() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("gyro-aim-old-aim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir_text = dir.to_string_lossy().into_owned();
+    init_game_memory();
+    let table = Table::new(&dir_text);
+    let check = |entries: Vec<ConfigEntry>, verify: fn(Settings, Settings)| {
+        let _ = std::fs::remove_file(dir.join("GyroAim.ini"));
+        CONFIG.lock().unwrap().clear();
+        ACTIONS.lock().unwrap().clear();
+        CONFIG.lock().unwrap().extend(entries);
+        let mut callbacks = no_callbacks();
+        assert!(table.load(&mut callbacks));
+        let ini = std::fs::read_to_string(dir.join("GyroAim.ini")).unwrap();
+        let parsed = Settings::parse_with_env(&ini, |_| None);
+        verify(config::current(), parsed);
+        unsafe { callbacks.shutdown.unwrap()(0) };
+    };
+    let entry = |key: &str, val| ConfigEntry { key: key.into(), val, cb: 0 };
+
+    // Old saved aiming settings with changed activation and accel, no new keys saved.
+    check(vec![
+        entry("sensitivity_x", ConfigVal::Int(144)),
+        entry("sniper_sensitivity_x", ConfigVal::Int(53)),
+        entry("activation", ConfigVal::Choice(2)),
+        entry("accel", ConfigVal::Float(2.2)),
+        entry("accel_min_dps", ConfigVal::Float(8.0)),
+        entry("accel_max_dps", ConfigVal::Float(90.0)),
+    ], |live, parsed| {
+        for s in [live, parsed] {
+            assert_eq!((s.aim_profile, s.sniper_profile), (AimProfile::Custom, AimProfile::Custom));
+            assert!(!s.r2_precision && !s.sniper_r2_freeze);
+            assert_eq!(s.activation, ActivationMode::L2OrWeapon);
+            assert_eq!(s.passenger_activation, ActivationMode::L2OrWeapon);
+            assert_eq!(s.scope_matching, 0.0);
+            let aim = s.aim_tuning(false);
+            assert!((aim.x - 1.44).abs() < 1e-5 && aim.fine == 1.0 && (aim.fast - 2.2).abs() < 1e-5);
+            assert_eq!((aim.start, aim.end), (8.0, 90.0));
+            let sniper = s.aim_tuning(true);
+            assert!((sniper.x - 0.53).abs() < 1e-5 && sniper.fine == 1.0 && (sniper.fast - 2.2).abs() < 1e-5);
+            assert_eq!((sniper.start, sniper.end), (8.0, 90.0));
+            // Custom stays linear instead of switching to Balanced's smoothstep curve.
+            assert!((s.aim_scale(28.5, false) - 1.3).abs() < 1e-5, "{}", s.aim_scale(28.5, false));
+        }
+        assert_eq!(config_val("aim_profile"), Some(ConfigVal::Choice(0)));
+        assert_eq!(config_val("sniper_profile"), Some(ConfigVal::Choice(0)));
+        assert_eq!(config_val("r2_precision"), Some(ConfigVal::Bool(false)));
+        assert_eq!(config_val("sniper_r2_freeze"), Some(ConfigVal::Bool(false)));
+        assert_eq!(config_val("passenger_activation"), Some(ConfigVal::Choice(2)));
+        assert_eq!(config_val("accel"), Some(ConfigVal::Float(f64::from(2.2f32))));
+        assert_eq!(config_val("accel_min_dps"), Some(ConfigVal::Float(8.0)));
+        assert_eq!(config_val("accel_max_dps"), Some(ConfigVal::Float(90.0)));
+        assert_eq!(config_val("sensitivity_x"), Some(ConfigVal::Int(144)));
+        assert_eq!(config_val("sniper_sensitivity_x"), Some(ConfigVal::Int(53)));
+    });
+
+    // Only auto_calibrate changed among pre-existing aiming keys.
+    check(vec![entry("auto_calibrate", ConfigVal::Bool(false))], |live, parsed| {
+        for s in [live, parsed] {
+            assert!(!s.auto_calibrate);
+            assert_eq!((s.aim_profile, s.sniper_profile), (AimProfile::Custom, AimProfile::Custom));
+            assert!(!s.r2_precision && !s.sniper_r2_freeze);
+            assert_eq!(s.scope_matching, 0.0);
+        }
+    });
+
+    // Saved new keys win even when they equal the new defaults.
+    check(vec![
+        entry("sensitivity_x", ConfigVal::Int(144)),
+        entry("activation", ConfigVal::Choice(2)),
+        entry("aim_profile", ConfigVal::Choice(2)),
+        entry("sniper_profile", ConfigVal::Choice(1)),
+        entry("r2_precision", ConfigVal::Bool(true)),
+        entry("sniper_r2_freeze", ConfigVal::Bool(true)),
+        entry("passenger_activation", ConfigVal::Choice(0)),
+    ], |live, parsed| {
+        for s in [live, parsed] {
+            assert_eq!((s.aim_profile, s.sniper_profile), (AimProfile::Balanced, AimProfile::Precision));
+            assert!(s.r2_precision && s.sniper_r2_freeze);
+            assert_eq!(s.activation, ActivationMode::L2OrWeapon);
+            assert_eq!(s.passenger_activation, ActivationMode::L2Hold);
+        }
+        assert_eq!(config_val("aim_profile"), Some(ConfigVal::Choice(2)));
+        assert_eq!(config_val("sniper_profile"), Some(ConfigVal::Choice(1)));
+        assert_eq!(config_val("r2_precision"), Some(ConfigVal::Bool(true)));
+        assert_eq!(config_val("sniper_r2_freeze"), Some(ConfigVal::Bool(true)));
+        assert_eq!(config_val("passenger_activation"), Some(ConfigVal::Choice(0)));
+    });
+
+    // Nothing saved gives Settings::default().
+    check(vec![], |live, parsed| {
+        assert_eq!(live, Settings::default());
+        assert_eq!(parsed, Settings::default());
+        assert_eq!(config_val("aim_profile"), Some(ConfigVal::Choice(2)));
+        assert_eq!(config_val("sniper_profile"), Some(ConfigVal::Choice(1)));
+        assert_eq!(config_val("r2_precision"), Some(ConfigVal::Bool(true)));
+        assert_eq!(config_val("sniper_r2_freeze"), Some(ConfigVal::Bool(true)));
+        assert_eq!(config_val("passenger_activation"), Some(ConfigVal::Choice(0)));
+    });
+
+    // Only steering saved migrates steering and keeps the new aiming defaults.
+    check(vec![
+        entry("steering", ConfigVal::Bool(true)),
+        entry("steering_sensitivity", ConfigVal::Float(1.75)),
+    ], |live, parsed| {
+        for s in [live, parsed] {
+            assert!(s.steering);
+            assert_eq!(s.steering_profile, SteeringProfile::Custom);
+            assert_eq!(s.steering_tuning().sensitivity, 1.75);
+            assert_eq!((s.aim_profile, s.sniper_profile), (AimProfile::Balanced, AimProfile::Precision));
+            assert!(s.r2_precision && s.sniper_r2_freeze);
+            assert_eq!(s.passenger_activation, ActivationMode::L2Hold);
+            assert_eq!(s.scope_matching, 100.0);
+        }
+    });
+
+    // Only driver_aim_priority saved (new in this branch) keeps the new aiming defaults.
+    check(vec![entry("driver_aim_priority", ConfigVal::Bool(true))], |live, parsed| {
+        for s in [live, parsed] {
+            assert!(s.driver_aim_priority);
+            assert_eq!((s.aim_profile, s.sniper_profile), (AimProfile::Balanced, AimProfile::Precision));
+            assert!(s.r2_precision && s.sniper_r2_freeze);
+            assert_eq!(s.passenger_activation, ActivationMode::L2Hold);
+            assert_eq!(s.scope_matching, 100.0);
+        }
+    });
+
+    // Only touch gate saved (legacy bool or explicit mode) keeps the new aiming defaults.
+    check(vec![entry("touch_gate", ConfigVal::Bool(true))], |live, parsed| {
+        for s in [live, parsed] {
+            assert_eq!(s.touch_gate, TouchGate::WhileTouched);
+            assert_eq!((s.aim_profile, s.sniper_profile), (AimProfile::Balanced, AimProfile::Precision));
+            assert!(s.r2_precision && s.sniper_r2_freeze);
+            assert_eq!(s.passenger_activation, ActivationMode::L2Hold);
+            assert_eq!(s.scope_matching, 100.0);
+        }
+    });
+    check(vec![entry("touch_gate_mode", ConfigVal::Choice(2))], |live, parsed| {
+        for s in [live, parsed] {
+            assert_eq!(s.touch_gate, TouchGate::PauseWhileTouched);
+            assert_eq!((s.aim_profile, s.sniper_profile), (AimProfile::Balanced, AimProfile::Precision));
+            assert!(s.r2_precision && s.sniper_r2_freeze);
+            assert_eq!(s.passenger_activation, ActivationMode::L2Hold);
+            assert_eq!(s.scope_matching, 100.0);
+        }
+    });
+
     std::fs::remove_dir_all(&dir).unwrap();
 }

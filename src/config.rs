@@ -2285,7 +2285,8 @@ mod host_config {
         ).is_some_and(|id| cfg.get_bool(id));
         let initial_gate = TouchGate::from(legacy_gate);
         let tuning = d.steering_tuning();
-        let ids = ConfigIds {
+        let mut saved_activation = d.passenger_activation;
+        let old_ids = ConfigIds {
             enabled: cfg.register_bool(
                 "enabled",
                 "Enable GyroAim",
@@ -2354,15 +2355,22 @@ mod host_config {
                 Some(on_invert_y),
                 0,
             ),
-            activation: cfg.register_choice(
-                "activation",
-                "On-Foot Activation",
-                "Choose when gyro aiming starts on foot. L2 and Weapon requires holding the left trigger with a weapon drawn.",
-                &ACTIVATION_OPTIONS,
-                d.activation.index(),
-                Some(on_activation),
-                0,
-            ),
+            activation: {
+                let id = cfg.register_choice(
+                    "activation",
+                    "On-Foot Activation",
+                    "Choose when gyro aiming starts on foot. L2 and Weapon requires holding the left trigger with a weapon drawn.",
+                    &ACTIVATION_OPTIONS,
+                    d.activation.index(),
+                    Some(on_activation),
+                    0,
+                );
+                // On first start, passengers without a saved override inherit the saved on-foot activation.
+                if first_start && let Some(id) = id {
+                    saved_activation = ActivationMode::from_index(cfg.get_choice(id));
+                }
+                id
+            },
             custom_l2_threshold: cfg.register_bool(
                 "custom_l2_threshold", "On-Foot Custom L2 Threshold",
                 "Use L2 Start for trigger-based gyro activation. Off restores the 15% press and 10% release thresholds.",
@@ -2378,7 +2386,7 @@ mod host_config {
                 "Passenger Activation",
                 "Choose when gyro aiming starts as a passenger. L2 and Weapon requires holding the left trigger with a weapon drawn.",
                 &ACTIVATION_OPTIONS,
-                d.passenger_activation.index(),
+                saved_activation.index(),
                 Some(on_passenger_activation),
                 0,
             ),
@@ -2476,6 +2484,26 @@ mod host_config {
                 Some(on_accel_max),
                 0,
             ),
+            // Registered early so saved old aiming settings can seed new defaults.
+            auto_calibrate: cfg.register_bool(
+                "auto_calibrate",
+                "Auto-Calibrate Rest Bias",
+                "Learn sensor drift while the controller is still and camera gyro is idle. Sony HID aiming, steering and flight share the correction.",
+                d.auto_calibrate,
+                Some(on_auto_calibrate),
+                0,
+            ),
+            ..ConfigIds::default()
+        };
+        // Old saved aiming settings default unsaved new keys to old-file behavior.
+        let saved_old_aiming = first_start && host_has_saved_old_aiming(cfg, old_ids, d);
+        let r2_default = !saved_old_aiming;
+        let (aim_default, sniper_default) = if saved_old_aiming {
+            (AimProfile::Custom, AimProfile::Custom)
+        } else {
+            (d.aim_profile, d.sniper_profile)
+        };
+        let ids = ConfigIds {
             driver_aim_priority: cfg.register_bool(
                 "driver_aim_priority",
                 "Aim When Armed",
@@ -2488,14 +2516,14 @@ mod host_config {
                 "sniper_r2_freeze",
                 "Freeze on R2",
                 "Pause camera gyro when R2 Assist applies. The trigger and stick still work.",
-                d.sniper_r2_freeze,
+                d.sniper_r2_freeze && r2_default,
                 Some(on_sniper_r2_freeze),
                 0,
             ),
             r2_precision: cfg.register_bool(
                 "r2_precision", "R2 Precision",
                 "Reduce gyro speed during a light pull. Combine with Freeze on R2 for a second stage.",
-                d.r2_precision, Some(on_r2_precision), 0,
+                d.r2_precision && r2_default, Some(on_r2_precision), 0,
             ),
             r2_precision_gain: cfg.register_int(
                 "r2_precision_gain", "Precision Speed (%)",
@@ -2547,7 +2575,7 @@ mod host_config {
                 "Aim Profile",
                 "Select six independent general aim settings. Open the overlay to edit the full curve or restore the profile.",
                 &aim_profiles,
-                d.aim_profile as u32,
+                aim_default as u32,
                 Some(on_aim_profile),
                 0,
             ),
@@ -2556,16 +2584,8 @@ mod host_config {
                 "Sniper Profile",
                 "Select six independent sniper settings. Open the overlay to edit the curve or restore the profile.",
                 &aim_profiles,
-                d.sniper_profile as u32,
+                sniper_default as u32,
                 Some(on_sniper_profile),
-                0,
-            ),
-            auto_calibrate: cfg.register_bool(
-                "auto_calibrate",
-                "Auto-Calibrate Rest Bias",
-                "Learn sensor drift while the controller is still and camera gyro is idle. Sony HID aiming, steering and flight share the correction.",
-                d.auto_calibrate,
-                Some(on_auto_calibrate),
                 0,
             ),
             touch_gate: cfg.register_choice(
@@ -2618,6 +2638,7 @@ mod host_config {
                 Some(on_steering_lock),
                 0,
             ),
+            ..old_ids
         };
         let _ = cfg.register_button(
             "recenter_steering",
@@ -2646,6 +2667,9 @@ mod host_config {
             if saved_steering {
                 initial.steering_profile = super::SteeringProfile::Custom;
             }
+            if saved_old_aiming {
+                initial.scope_matching = 0.0;
+            }
             let s = read_host(cfg, ids, initial);
             let mut ini = super::INI.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(file) = ini.as_mut()
@@ -2666,7 +2690,7 @@ mod host_config {
         super::reload_from_disk().unwrap_or_else(super::current)
     }
 
-    fn host_has_saved_aiming(cfg: Config, ids: ConfigIds, d: Settings) -> bool {
+    fn host_has_saved_old_aiming(cfg: Config, ids: ConfigIds, d: Settings) -> bool {
         ids.enabled.is_some_and(|id| cfg.get_bool(id) != d.enabled)
             || ids.sensitivity_x.is_some_and(|id| cfg.get_int(id) != i64::from(d.sens_x_pct()))
             || ids.sensitivity_y.is_some_and(|id| cfg.get_int(id) != i64::from(d.sens_y_pct()))
@@ -2679,11 +2703,6 @@ mod host_config {
             || ids.invert_x.is_some_and(|id| cfg.get_bool(id) != d.invert_x())
             || ids.invert_y.is_some_and(|id| cfg.get_bool(id) != d.invert_y())
             || ids.activation.is_some_and(|id| cfg.get_choice(id) != d.activation.index())
-            || ids.custom_l2_threshold.is_some_and(|id| cfg.get_bool(id) != d.custom_l2_threshold)
-            || ids.l2_threshold.is_some_and(|id| cfg.get_int(id) != d.l2_threshold as i64)
-            || ids.passenger_activation.is_some_and(|id| cfg.get_choice(id) != d.passenger_activation.index())
-            || ids.passenger_custom_l2_threshold.is_some_and(|id| cfg.get_bool(id) != d.passenger_custom_l2_threshold)
-            || ids.passenger_l2_threshold.is_some_and(|id| cfg.get_int(id) != d.passenger_l2_threshold as i64)
             || ids.driving.is_some_and(|id| cfg.get_choice(id) != d.driving.index())
             || ids.space.is_some_and(|id| cfg.get_choice(id) != d.space.index())
             || ids.smoothing_ms.is_some_and(|id| cfg.get_float(id) != f64::from(d.smoothing_ms))
@@ -2692,6 +2711,16 @@ mod host_config {
             || ids.accel.is_some_and(|id| cfg.get_float(id) != f64::from(d.accel_max))
             || ids.accel_min_dps.is_some_and(|id| cfg.get_float(id) != f64::from(d.accel_min_dps))
             || ids.accel_max_dps.is_some_and(|id| cfg.get_float(id) != f64::from(d.accel_max_dps))
+            || ids.auto_calibrate.is_some_and(|id| cfg.get_bool(id) != d.auto_calibrate)
+    }
+
+    fn host_has_saved_aiming(cfg: Config, ids: ConfigIds, d: Settings) -> bool {
+        host_has_saved_old_aiming(cfg, ids, d)
+            || ids.custom_l2_threshold.is_some_and(|id| cfg.get_bool(id) != d.custom_l2_threshold)
+            || ids.l2_threshold.is_some_and(|id| cfg.get_int(id) != d.l2_threshold as i64)
+            || ids.passenger_activation.is_some_and(|id| cfg.get_choice(id) != d.passenger_activation.index())
+            || ids.passenger_custom_l2_threshold.is_some_and(|id| cfg.get_bool(id) != d.passenger_custom_l2_threshold)
+            || ids.passenger_l2_threshold.is_some_and(|id| cfg.get_int(id) != d.passenger_l2_threshold as i64)
             || ids.driver_aim_priority.is_some_and(|id| cfg.get_bool(id) != d.driver_aim_priority)
             || ids.sniper_r2_freeze.is_some_and(|id| cfg.get_bool(id) != d.sniper_r2_freeze)
             || ids.r2_precision.is_some_and(|id| cfg.get_bool(id) != d.r2_precision)
@@ -2704,7 +2733,6 @@ mod host_config {
             || ids.sniper_r2_threshold.is_some_and(|id| cfg.get_int(id) != d.sniper_r2_threshold.round() as i64)
             || ids.aim_profile.is_some_and(|id| cfg.get_choice(id) != d.aim_profile as u32)
             || ids.sniper_profile.is_some_and(|id| cfg.get_choice(id) != d.sniper_profile as u32)
-            || ids.auto_calibrate.is_some_and(|id| cfg.get_bool(id) != d.auto_calibrate)
             || ids.touch_gate.is_some_and(|id| cfg.get_choice(id) != d.touch_gate as u32)
     }
 
